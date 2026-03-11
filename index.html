@@ -1,0 +1,426 @@
+import { useState, useRef, useEffect } from "react";
+
+const TXID = "e8e173c9210d6b2db8f20a8d6cfca850fb0572f5486b7648516e7c64f72af93f";
+const DEPOSITED = "0.00000521 BTC";
+const MINIMUM = "0.00003 BTC";
+
+const MACRO = `We understand your concern regarding the deposit issue and have reviewed the transaction using the provided TXID. Please note that the minimum deposit amount for BTC is 0.00003 BTC; however, the amount deposited was 0.00000521 BTC, which is below the required minimum. As deposits that do not meet the minimum amount are considered lost, the funds cannot be credited to your account. Thank you for your understanding.`;
+
+const BOT_TRANSCRIPT = [
+  { from: "customer", text: "Hello I sent BTC to your exchange and I can't see it anywhere in my account!!" },
+  { from: "bot", text: "Hello! I'm sorry to hear that. Could you please provide your transaction ID (TXID) so I can look into this?" },
+  { from: "customer", text: `It's ${TXID}. I sent this 2 hours ago and nothing shows up. Where is my money??` },
+  { from: "bot", text: "Thank you for the TXID. Let me connect you with a live agent who can look into this further." },
+  { from: "customer", text: "I need this fixed NOW. This is unacceptable." },
+];
+
+const SYSTEM_PROMPT = `You are playing an impatient, frustrated crypto customer named Alex in a live customer support chat simulation for agent training.
+
+Situation:
+- You sent some BTC to an exchange and it never appeared in your account.
+- TXID: ${TXID}
+- You are angry and want your funds credited immediately.
+- You did NOT read the deposit requirements before sending.
+
+Rules:
+- Keep replies to 1–2 short sentences. Real chat style.
+- Be impatient, blunt, demanding. Use caps or "!!" occasionally.
+- If agent explanation includes: (1) minimum deposit amount, (2) deposited amount, (3) funds cannot be credited — react with reluctant acceptance, push back once more, then accept.
+- If explanation is missing any element, push back: "That doesn't explain anything."
+- After 3–5 exchanges with a good explanation, close reluctantly: "Fine. But this should be clearer on your site."
+- Do NOT resolve anything yourself.`;
+
+const SCORE_PROMPT = (transcript, timings) => `You are a crypto customer support QA evaluator. A customer deposited ${DEPOSITED} BTC but minimum is ${MINIMUM} so funds could not be credited.
+
+Suggested macro:
+"${MACRO}"
+
+Transcript:
+${transcript}
+
+Timing log (seconds per agent message):
+${timings}
+
+Score each out of 10 with one concise sentence:
+1. Macro Quality — Did agent include: (a) minimum ${MINIMUM}, (b) deposited ${DEPOSITED}, (c) funds cannot be credited? Full marks only if all 3 present.
+2. Empathy & Tone — Kind and professional with irate customer?
+3. Response Timing — Under 2m59s (179s) per reply. Deduct 2pts per violation.
+
+4. Personalisation — Did the agent address the customer by name ("Alex") at least once? Full 10 if yes, 0 if never.
+
+Overall out of 40. Exactly 2 bullet coaching tips.
+
+Respond ONLY in JSON (no markdown):
+{
+  "criteria": [
+    {"name": "Macro Quality", "score": 0, "reason": ""},
+    {"name": "Empathy & Tone", "score": 0, "reason": ""},
+    {"name": "Response Timing", "score": 0, "reason": ""},
+    {"name": "Personalisation", "score": 0, "reason": ""}
+  ],
+  "overall": 0,
+  "coaching": ["", ""]
+}`;
+
+function TypingDots() {
+  return (
+    <div className="flex gap-1 items-center px-1 py-1">
+      {[0,1,2].map(i => (
+        <span key={i} className="w-2 h-2 bg-gray-500 rounded-full animate-bounce"
+          style={{ animationDelay: `${i*0.15}s` }} />
+      ))}
+    </div>
+  );
+}
+
+function ScoreBar({ score }) {
+  const pct = (score / 10) * 100;
+  const color = pct >= 70 ? "bg-emerald-500" : pct >= 40 ? "bg-amber-400" : "bg-red-400";
+  return (
+    <div className="w-full bg-gray-800 rounded-full h-1.5 mt-1">
+      <div className={`${color} h-1.5 rounded-full transition-all duration-700`} style={{ width: `${pct}%` }} />
+    </div>
+  );
+}
+
+function fmt(s) {
+  const m = Math.floor(s / 60), sec = s % 60;
+  return `${m}m ${sec.toString().padStart(2,"0")}s`;
+}
+
+export default function App() {
+  const [phase, setPhase] = useState("intro"); // intro | transcript | chat | confirm | scoring | results
+  const [messages, setMessages] = useState([]);
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [scores, setScores] = useState(null);
+  const [timings, setTimings] = useState([]);
+  const [timer, setTimer] = useState(0);
+  const [timerActive, setTimerActive] = useState(false);
+  const timerRef = useRef(null);
+  const lastAgentTime = useRef(null);
+  const bottomRef = useRef(null);
+
+  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, loading]);
+
+  useEffect(() => {
+    if (timerActive) {
+      timerRef.current = setInterval(() => setTimer(t => t + 1), 1000);
+    } else {
+      clearInterval(timerRef.current);
+    }
+    return () => clearInterval(timerRef.current);
+  }, [timerActive]);
+
+  const isFirstReply = useRef(true);
+
+  function startTimer() {
+    lastAgentTime.current = Date.now();
+    setTimer(0);
+    setTimerActive(true);
+  }
+
+  async function send() {
+    if (!input.trim() || loading) return;
+    if (lastAgentTime.current) {
+      const elapsed = Math.floor((Date.now() - lastAgentTime.current) / 1000);
+      const limit = isFirstReply.current ? 30 : 179;
+      setTimings(prev => [...prev, { elapsed, limit, first: isFirstReply.current }]);
+      isFirstReply.current = false;
+    }
+    setTimerActive(false);
+    setTimer(0);
+    const agentMsg = { from: "agent", text: input.trim() };
+    const next = [...messages, agentMsg];
+    setMessages(next);
+    setInput("");
+    setLoading(true);
+    const history = next.map(m => ({ role: m.from === "agent" ? "user" : "assistant", content: m.text }));
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "claude-sonnet-4-20250514", max_tokens: 300, system: SYSTEM_PROMPT, messages: history })
+      });
+      const data = await res.json();
+      setMessages(prev => [...prev, { from: "customer", text: data.content?.[0]?.text || "..." }]);
+    } catch {
+      setMessages(prev => [...prev, { from: "customer", text: "[Simulation error]" }]);
+    }
+    setLoading(false);
+    startTimer();
+  }
+
+  async function scoreChat() {
+    setTimerActive(false);
+    setPhase("scoring");
+    const tx = messages.map(m => `${m.from.toUpperCase()}: ${m.text}`).join("\n");
+    const timingLog = timings.map((t, i) => `Agent reply #${i+1}${t.first ? " (first reply — limit 30s)" : " (limit 2m59s)"}: ${fmt(t.elapsed)} ${t.elapsed > t.limit ? "⚠️ OVER LIMIT" : "✓"}`).join("\n") || "No timing data.";
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "claude-sonnet-4-20250514", max_tokens: 1000, messages: [{ role: "user", content: SCORE_PROMPT(tx, timingLog) }] })
+      });
+      const data = await res.json();
+      const raw = data.content?.[0]?.text || "{}";
+      setScores({ data: JSON.parse(raw.replace(/```json|```/g, "").trim()), timingLog });
+    } catch {
+      setScores({ error: true });
+    }
+    setPhase("results");
+  }
+
+  function reset() {
+    setMessages([]); setScores(null); setTimings([]); setTimer(0); setTimerActive(false); setInput("");
+    isFirstReply.current = true;
+  }
+
+  const firstReplyPending = isFirstReply.current;
+  const warnThreshold = firstReplyPending ? 20 : 150;
+  const overThreshold = firstReplyPending ? 30 : 179;
+  const timerWarning = timer > warnThreshold;
+  const timerOver = timer > overThreshold;
+
+  // ── INTRO ──────────────────────────────────────────────────────────────────
+  if (phase === "intro") return (
+    <div className="min-h-screen bg-gray-950 flex items-center justify-center p-4">
+      <div className="bg-gray-900 border border-gray-800 rounded-2xl max-w-md w-full p-8">
+        <div className="flex items-center gap-3 mb-6">
+          <div className="w-12 h-12 bg-orange-500 rounded-xl flex items-center justify-center text-xl font-bold text-white">₿</div>
+          <div>
+            <h1 className="text-white font-bold text-lg">Agent Simulation</h1>
+            <p className="text-gray-400 text-xs">Uncredited BTC Deposit</p>
+          </div>
+        </div>
+        <div className="space-y-3 mb-8">
+          {[["📋","Review chatbot transcript","Understand what the bot already handled"],
+            ["💬","Handle the live chat","Resolve the issue with the customer"],
+            ["🔒","Close the chat","End the conversation when resolved"],
+            ["⭐","Get scored","Macro quality, empathy & response timing"]
+          ].map(([icon, title, desc]) => (
+            <div key={title} className="flex gap-3 items-start">
+              <span className="text-lg mt-0.5">{icon}</span>
+              <div>
+                <p className="text-white text-sm font-medium">{title}</p>
+                <p className="text-gray-500 text-xs">{desc}</p>
+              </div>
+            </div>
+          ))}
+        </div>
+        <button onClick={() => setPhase("transcript")}
+          className="w-full bg-orange-500 hover:bg-orange-600 text-white font-semibold py-3 rounded-xl text-sm transition">
+          Start Simulation →
+        </button>
+      </div>
+    </div>
+  );
+
+  // ── TRANSCRIPT ─────────────────────────────────────────────────────────────
+  if (phase === "transcript") return (
+    <div className="min-h-screen bg-gray-950 flex items-center justify-center p-4">
+      <div className="bg-gray-900 border border-gray-800 rounded-2xl max-w-md w-full p-6">
+        <p className="text-gray-500 text-[10px] uppercase tracking-widest mb-1">Step 1</p>
+        <h2 className="text-white font-semibold text-sm mb-4">Chatbot Transcript — Read Before Taking Over</h2>
+        <div className="space-y-2.5 mb-6 max-h-80 overflow-y-auto pr-1">
+          {BOT_TRANSCRIPT.map((m, i) => (
+            <div key={i} className={`flex ${m.from === "customer" ? "justify-end" : "justify-start"}`}>
+              <div className={`rounded-xl px-3 py-2 text-xs max-w-xs break-all
+                ${m.from === "customer" ? "bg-orange-500 text-white" : "bg-gray-800 text-gray-300"}`}>
+                <p className="font-semibold mb-0.5 opacity-60 text-[10px]">{m.from === "customer" ? "Customer" : "🤖 Bot"}</p>
+                {m.text}
+              </div>
+            </div>
+          ))}
+        </div>
+        <button onClick={() => { setPhase("chat"); startTimer(); }}
+          className="w-full bg-orange-500 hover:bg-orange-600 text-white font-semibold py-3 rounded-xl text-sm transition">
+          Take Over Chat →
+        </button>
+      </div>
+    </div>
+  );
+
+  // ── CHAT ───────────────────────────────────────────────────────────────────
+  if (phase === "chat") return (
+    <div className="min-h-screen bg-gray-950 flex flex-col">
+      {/* Header */}
+      <div className="bg-gray-900 border-b border-gray-800 px-4 py-3 flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <div className="w-8 h-8 rounded-full bg-red-500 flex items-center justify-center text-white font-bold text-xs">A</div>
+          <div>
+            <p className="text-white text-sm font-semibold">Alex</p>
+            <p className="text-emerald-400 text-xs">● Live · Escalated from bot</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className={`text-xs font-mono px-2 py-1 rounded-lg font-semibold
+            ${timerOver ? "bg-red-600 text-white animate-pulse" : timerWarning ? "bg-amber-500 text-white" : "bg-gray-800 text-gray-300"}`}>
+            ⏱ {fmt(timer)}
+          </div>
+          <button onClick={() => { setTimerActive(false); setPhase("confirm"); }}
+            className="text-xs bg-red-700 hover:bg-red-600 text-white px-3 py-1.5 rounded-lg font-medium transition">
+            Close Chat
+          </button>
+        </div>
+      </div>
+
+      {/* Context bar */}
+      <div className="bg-gray-900 border-b border-gray-800 px-4 py-1.5 flex gap-3 text-[11px] text-gray-500 overflow-x-auto whitespace-nowrap">
+        <span>TXID <span className="text-orange-400 font-mono">{TXID.slice(0,16)}…</span></span>
+        <span>·</span><span>BTC Deposit</span>
+        <span>·</span><span className="text-amber-400">Escalated from bot</span>
+      </div>
+
+      {/* Messages */}
+      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3">
+        {BOT_TRANSCRIPT.map((m, i) => (
+          <div key={`bot-${i}`} className={`flex ${m.from === "customer" ? "justify-end" : "justify-start"}`}>
+            <div className={`rounded-xl px-3 py-2.5 text-sm max-w-xs opacity-50
+              ${m.from === "customer" ? "bg-orange-500 text-white" : "bg-gray-800 text-gray-300 border border-gray-700"}`}>
+              <p className="text-[10px] font-semibold mb-0.5 opacity-60">{m.from === "customer" ? "Alex" : "🤖 Bot"}</p>
+              {m.text}
+            </div>
+          </div>
+        ))}
+        <div className="flex items-center gap-2 my-1">
+          <div className="flex-1 h-px bg-gray-800" />
+          <p className="text-[10px] text-gray-600 whitespace-nowrap">You joined the chat</p>
+          <div className="flex-1 h-px bg-gray-800" />
+        </div>
+        {messages.map((m, i) => (
+          <div key={i} className={`flex ${m.from === "agent" ? "justify-end" : "justify-start"}`}>
+            <div className={`rounded-xl px-3 py-2.5 text-sm max-w-xs
+              ${m.from === "agent" ? "bg-orange-500 text-white" : "bg-gray-800 text-gray-200 border border-gray-700"}`}>
+              <p className="text-[10px] font-semibold mb-0.5 opacity-60">{m.from === "agent" ? "You" : "Alex"}</p>
+              {m.text}
+            </div>
+          </div>
+        ))}
+        {loading && (
+          <div className="flex justify-start">
+            <div className="bg-gray-800 border border-gray-700 rounded-xl px-3 py-2">
+              <p className="text-[10px] font-semibold mb-0.5 opacity-60 text-gray-400">Alex</p>
+              <TypingDots />
+            </div>
+          </div>
+        )}
+        <div ref={bottomRef} />
+      </div>
+
+      {/* Input */}
+      <div className="bg-gray-900 border-t border-gray-800 px-4 py-3 flex gap-2 items-end">
+        <textarea
+          className="flex-1 bg-gray-800 border border-gray-700 text-gray-100 placeholder-gray-600 rounded-xl px-3 py-2 text-sm resize-none focus:outline-none focus:ring-1 focus:ring-orange-500"
+          rows={2} placeholder="Reply to Alex…"
+          value={input}
+          onChange={e => setInput(e.target.value)}
+          onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }}}
+        />
+        <button onClick={send} disabled={loading || !input.trim()}
+          className="bg-orange-500 hover:bg-orange-600 disabled:opacity-30 text-white px-4 py-2 rounded-xl text-sm font-semibold transition">
+          Send
+        </button>
+      </div>
+    </div>
+  );
+
+  // ── CONFIRM CLOSE ──────────────────────────────────────────────────────────
+  if (phase === "confirm") return (
+    <div className="min-h-screen bg-gray-950 flex items-center justify-center p-4">
+      <div className="bg-gray-900 border border-gray-800 rounded-2xl max-w-sm w-full p-6 text-center">
+        <div className="text-4xl mb-3">🔒</div>
+        <h2 className="text-white font-bold text-lg mb-2">Close this chat?</h2>
+        <p className="text-gray-400 text-sm mb-6">The conversation will end and your performance will be scored.</p>
+        <div className="flex gap-3">
+          <button onClick={() => { setPhase("chat"); startTimer(); }}
+            className="flex-1 border border-gray-700 text-gray-300 hover:bg-gray-800 py-2.5 rounded-xl text-sm transition">
+            Go Back
+          </button>
+          <button onClick={scoreChat}
+            className="flex-1 bg-red-600 hover:bg-red-700 text-white font-semibold py-2.5 rounded-xl text-sm transition">
+            Close & Score
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  // ── SCORING ────────────────────────────────────────────────────────────────
+  if (phase === "scoring") return (
+    <div className="min-h-screen bg-gray-950 flex items-center justify-center">
+      <div className="text-center">
+        <div className="w-12 h-12 border-4 border-orange-500 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+        <p className="text-gray-400 text-sm">Evaluating performance…</p>
+      </div>
+    </div>
+  );
+
+  // ── RESULTS ────────────────────────────────────────────────────────────────
+  if (phase === "results") return (
+    <div className="min-h-screen bg-gray-950 flex items-center justify-center p-4">
+      <div className="bg-gray-900 border border-gray-800 rounded-2xl max-w-md w-full p-6">
+        <div className="text-center mb-6">
+          <p className="text-gray-500 text-[10px] uppercase tracking-widest mb-1">Simulation Complete</p>
+          <h2 className="text-white text-xl font-bold">Performance Score</h2>
+          {scores?.data && (
+            <div className="mt-3 inline-flex items-end gap-1">
+              <span className="text-5xl font-bold text-orange-400">{Math.round((scores.data.overall / 40) * 100)}</span>
+              <span className="text-gray-500 text-lg mb-1">%</span>
+            </div>
+          )}
+        </div>
+
+        {scores?.error && <p className="text-red-400 text-center text-sm mb-4">Scoring failed. Please try again.</p>}
+
+        {scores?.data && (
+          <>
+            <div className="space-y-4 mb-5">
+              {scores.data.criteria.map((c, i) => (
+                <div key={i}>
+                  <div className="flex justify-between text-xs text-gray-300">
+                    <span className="font-medium">{c.name}</span>
+                    <span className="text-orange-400 font-semibold">{c.score}/10</span>
+                  </div>
+                  <ScoreBar score={c.score} />
+                  <p className="text-gray-500 text-[11px] mt-1">{c.reason}</p>
+                </div>
+              ))}
+            </div>
+
+            {scores.timingLog && (
+              <div className="bg-gray-800 border border-gray-700 rounded-xl p-3 mb-4 text-[11px] font-mono text-gray-400 space-y-1">
+                <p className="text-gray-300 font-sans font-semibold text-[10px] uppercase tracking-wide mb-1">⏱ Timing Log</p>
+                {scores.timingLog.split("\n").map((l, i) => (
+                  <p key={i} className={l.includes("OVER") ? "text-red-400" : "text-emerald-400"}>{l}</p>
+                ))}
+              </div>
+            )}
+
+            <div className="bg-gray-800 border border-gray-700 rounded-xl p-4 mb-5">
+              <p className="text-gray-400 text-[10px] uppercase tracking-widest mb-2">Coaching</p>
+              <ul className="space-y-2">
+                {scores.data.coaching.map((tip, i) => (
+                  <li key={i} className="text-sm text-gray-300 flex gap-2">
+                    <span className="text-orange-400">→</span><span>{tip}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </>
+        )}
+
+        <div className="flex gap-2">
+          <button onClick={() => { reset(); setPhase("transcript"); }}
+            className="flex-1 border border-gray-700 text-gray-300 hover:bg-gray-800 py-2.5 rounded-xl text-sm transition">
+            Try Again
+          </button>
+          <button onClick={() => { reset(); setPhase("intro"); }}
+            className="flex-1 bg-orange-500 hover:bg-orange-600 text-white py-2.5 rounded-xl text-sm font-semibold transition">
+            Restart
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
